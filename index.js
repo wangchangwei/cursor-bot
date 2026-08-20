@@ -1,15 +1,16 @@
 /**
  * 飞书机器人 + Cursor CLI 桥接服务
- * 
+ *
  * 功能：接收飞书消息，调用 Cursor CLI 处理，返回结果
- * 
+ *
  * @author Cursor AI Assistant
  * @version 1.0.0
  */
 
 import { config as dotenvConfig } from 'dotenv';
 import * as lark from '@larksuiteoapi/node-sdk';
-import { spawn, execSync } from 'child_process';
+import { execSync } from 'child_process';
+import { spawn } from 'cross-spawn';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -25,13 +26,16 @@ const config = {
   // 飞书应用凭证（从环境变量读取）
   appId: process.env.FEISHU_APP_ID,
   appSecret: process.env.FEISHU_APP_SECRET,
-  
+
   // Cursor CLI 工作目录（可选，默认当前目录）
   workDir: process.env.CURSOR_WORK_DIR || process.cwd(),
-  
+
+  // 默认执行模式：ask | agent | plan（可选，默认 agent）
+  defaultMode: (process.env.CURSOR_DEFAULT_MODE || 'agent').toLowerCase(),
+
   // ripgrep 路径（可选，如果已在系统 PATH 中则无需配置）
   ripgrepPath: process.env.RIPGREP_PATH || '',
-  
+
   // 本地 API 服务端口（供 Cursor CLI 调用）
   apiPort: parseInt(process.env.API_PORT) || 3456,
 };
@@ -39,6 +43,12 @@ const config = {
 // 验证必要配置
 if (!config.appId || !config.appSecret) {
   console.error('❌ 错误：请在 .env 文件中配置 FEISHU_APP_ID 和 FEISHU_APP_SECRET');
+  process.exit(1);
+}
+
+const VALID_MODES = new Set(['ask', 'agent', 'plan']);
+if (!VALID_MODES.has(config.defaultMode)) {
+  console.error(`❌ 错误：CURSOR_DEFAULT_MODE 无效（${config.defaultMode}），仅支持 ask / agent / plan`);
   process.exit(1);
 }
 
@@ -64,11 +74,11 @@ const originalError = console.error;
 
 function writeLog(level, ...args) {
   const timestamp = new Date().toLocaleString();
-  const message = args.map(arg => 
-    typeof arg === 'object' ? JSON.stringify(arg) : String(arg)
+  const message = args.map(arg =>
+      typeof arg === 'object' ? JSON.stringify(arg) : String(arg)
   ).join(' ');
   const logLine = `[${timestamp}] [${level}] ${message}\n`;
-  
+
   try {
     fs.appendFileSync(LOG_FILE, logLine);
   } catch (e) {
@@ -166,12 +176,12 @@ function isMessageProcessed(messageId) {
     return true;
   }
   processedMessages.add(messageId);
-  
+
   // 定时清理过期的消息 ID
   setTimeout(() => {
     processedMessages.delete(messageId);
   }, MESSAGE_CACHE_TTL);
-  
+
   return false;
 }
 
@@ -193,18 +203,18 @@ async function fetchBotInfo() {
     });
     const tokenData = await tokenResp.json();
     const token = tokenData.tenant_access_token;
-    
+
     if (!token) {
       console.error('[机器人] 获取 token 失败:', JSON.stringify(tokenData));
       return;
     }
-    
+
     // 调用 bot info API
     const resp = await fetch('https://open.feishu.cn/open-apis/bot/v3/info/', {
       headers: { 'Authorization': `Bearer ${token}` },
     });
     const data = await resp.json();
-    
+
     const openId = data?.bot?.open_id;
     if (openId) {
       botOpenId = openId;
@@ -222,14 +232,24 @@ async function callCursorCLI(prompt, mode = 'agent', chatId = null, onStream = n
   console.log(`[Cursor CLI] 执行任务: ${prompt.substring(0, 50)}...`);
   console.log(`[Cursor CLI] 模式: ${mode}`);
   console.log(`[Cursor CLI] 工作目录: ${config.workDir}`);
-  
+
   // 获取现有会话（如果有）
   const existingSession = chatId ? getSession(chatId) : null;
   const conversationId = existingSession?.conversationId;
-  
+
   // 构建命令参数
-  const args = ['-p', '--force', '--output-format', 'stream-json', '--stream-partial-output', '--approve-mcps'];
-  
+  // --trust：无交互环境下信任工作区（否则会因 Workspace Trust 直接退出）
+  const args = ['-p', '--trust', '--output-format', 'stream-json', '--stream-partial-output', '--approve-mcps'];
+
+  if (mode === 'ask') {
+    args.push('--mode=ask');
+  } else if (mode === 'plan') {
+    args.push('--mode=plan');
+  } else {
+    // agent 模式才自动放行命令执行
+    args.push('--force');
+  }
+
   // 如果有现有会话，使用 --resume 参数继续对话
   if (conversationId) {
     args.push('--resume', conversationId);
@@ -237,24 +257,22 @@ async function callCursorCLI(prompt, mode = 'agent', chatId = null, onStream = n
   } else {
     console.log(`[Cursor CLI] 开始新会话`);
   }
-  
+
   console.log(`[Cursor CLI] 命令: agent ${args.join(' ')}`);
-  
+
   // 清除可能导致问题的环境变量
   const cleanEnv = { ...process.env };
   delete cleanEnv.CURSOR_CLI;
   delete cleanEnv.CURSOR_AGENT;
-  
+
   return new Promise((resolve, reject) => {
-    // 显式指定 shell：Windows 用 cmd.exe，避免 Node.js 回退到 /bin/sh
-    const shellOption = process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : true;
+    // 使用 cross-spawn：Windows 下可正确找到 agent.cmd，且无需 shell:true
     const child = spawn('agent', args, {
       cwd: config.workDir,
       env: cleanEnv,
-      shell: shellOption,
       stdio: ['pipe', 'pipe', 'pipe']
     });
-    
+
     // 注册活跃任务（用于 stop 命令）
     if (chatId) {
       activeTasks.set(chatId, {
@@ -263,35 +281,35 @@ async function callCursorCLI(prompt, mode = 'agent', chatId = null, onStream = n
         startTime: Date.now(),
       });
     }
-    
+
     // 清理任务的辅助函数
     const cleanupTask = () => {
       if (chatId) {
         activeTasks.delete(chatId);
       }
     };
-    
+
     let result = '';
     let accumulatedText = ''; // 累积所有流式 delta 片段
     let newConversationId = null;
     let wasKilled = false;
-    
+
     // 流式更新节流：最快 1.5 秒更新一次卡片
     let lastStreamTime = 0;
     let streamTimer = null;
     let streamUpdatePromise = Promise.resolve(); // 确保更新按顺序执行
     const STREAM_INTERVAL = 1500;
-    
+
     const flushStream = (text) => {
       if (onStream && text) {
         // 链式执行，确保上一次更新完成后再发下一次
         streamUpdatePromise = streamUpdatePromise
-          .then(() => onStream(text))
-          .catch(() => {}); // 忽略更新失败
+            .then(() => onStream(text))
+            .catch(() => {}); // 忽略更新失败
         lastStreamTime = Date.now();
       }
     };
-    
+
     const throttledStream = (text) => {
       if (!onStream || !text) return;
       const now = Date.now();
@@ -305,34 +323,34 @@ async function callCursorCLI(prompt, mode = 'agent', chatId = null, onStream = n
         streamTimer = setTimeout(() => flushStream(text), STREAM_INTERVAL - (now - lastStreamTime));
       }
     };
-    
+
     child.stdout.on('data', (data) => {
       const text = data.toString();
       console.log(`[Cursor CLI 输出] ${text.substring(0, 200)}`);
-      
+
       // 解析每一行 JSON
       const lines = text.split('\n').filter(line => line.trim());
       for (const line of lines) {
         try {
           const json = JSON.parse(line);
-          
+
           // 获取会话 ID（用于后续 --resume）
           if (json.conversation_id) {
             newConversationId = json.conversation_id;
             console.log(`[Cursor CLI] 获取到会话ID: ${newConversationId}`);
           }
-          
+
           // 备用：从其他字段获取会话 ID
           if (!newConversationId && json.session_id) {
             newConversationId = json.session_id;
           }
-          
+
           // 获取最终结果
           if (json.type === 'result' && json.result) {
             result = json.result;
             console.log(`[Cursor CLI] 获取到结果: ${result.substring(0, 100)}...`);
           }
-          
+
           // 获取助手消息 + 触发流式回调
           if (json.type === 'assistant' && json.message?.content?.[0]?.text) {
             const chunkText = json.message.content[0].text;
@@ -350,33 +368,33 @@ async function callCursorCLI(prompt, mode = 'agent', chatId = null, onStream = n
         }
       }
     });
-    
+
     child.stderr.on('data', (data) => {
       console.log(`[Cursor CLI 错误] ${data.toString()}`);
     });
-    
+
     child.on('close', async (code) => {
       console.log(`[Cursor CLI] 退出码: ${code}`);
       cleanupTask();
       if (streamTimer) clearTimeout(streamTimer);
-      
+
       // 等待所有流式更新完成，避免和最终更新竞争
       try { await streamUpdatePromise; } catch(e) {}
-      
+
       // 如果是被用户手动终止的
       if (wasKilled) {
         reject(new Error('STOPPED_BY_USER'));
         return;
       }
-      
+
       // 保存会话 ID（用于后续继续对话）
       if (chatId && newConversationId) {
         saveSession(chatId, newConversationId);
       }
-      
+
       // 优先使用 result，否则使用累积的文本
       const finalResult = result || accumulatedText;
-      
+
       if (finalResult) {
         resolve(finalResult);
       } else if (code === 0) {
@@ -385,23 +403,23 @@ async function callCursorCLI(prompt, mode = 'agent', chatId = null, onStream = n
         reject(new Error(`命令退出码: ${code}`));
       }
     });
-    
+
     child.on('error', (err) => {
       console.log(`[Cursor CLI] 错误: ${err.message}`);
       cleanupTask();
       if (streamTimer) clearTimeout(streamTimer);
       reject(err);
     });
-    
+
     // 标记进程可被外部终止
     child.markAsKilled = () => {
       wasKilled = true;
     };
-    
+
     // 通过 stdin 发送提示词
     child.stdin.write(prompt);
     child.stdin.end();
-    
+
   });
 }
 
@@ -411,17 +429,17 @@ function readLogFile(lines = 10) {
     if (!fs.existsSync(LOG_FILE)) {
       return '日志文件不存在';
     }
-    
+
     const content = fs.readFileSync(LOG_FILE, 'utf-8');
     const allLines = content.split('\n').filter(line => line.trim());
-    
+
     // 获取最后 N 行
     const lastLines = allLines.slice(-lines);
-    
+
     if (lastLines.length === 0) {
       return '日志为空';
     }
-    
+
     return `📋 最近 ${lastLines.length} 行日志：\n\n${lastLines.join('\n')}`;
   } catch (error) {
     return `读取日志失败：${error.message}`;
@@ -435,14 +453,14 @@ function stopTask(chatId) {
     console.log(`[Stop] 终止任务: ${task.prompt}...`);
     task.child.markAsKilled?.();
     task.child.kill('SIGTERM');
-    
+
     // 如果 SIGTERM 不起作用，强制 SIGKILL
     setTimeout(() => {
       if (!task.child.killed) {
         task.child.kill('SIGKILL');
       }
     }, 1000);
-    
+
     activeTasks.delete(chatId);
     const duration = Math.round((Date.now() - task.startTime) / 1000);
     return { stopped: true, prompt: task.prompt, duration };
@@ -457,7 +475,7 @@ function extractTextFromPost(content) {
     // { "title": "可选标题", "content": [[{tag:"text", text:"..."}, {tag:"at", user_name:"xxx"}, ...], [...]] }
     // 可能嵌套在语言 key 下：{ "zh_cn": { "title": ..., "content": ... } }
     let postBody = content;
-    
+
     // 处理多语言包装：{ zh_cn: { title, content } } 或 { en_us: { title, content } }
     if (!postBody.content && !postBody.title) {
       // 尝试获取第一个语言版本
@@ -476,19 +494,19 @@ function extractTextFromPost(content) {
         }
       }
     }
-    
+
     const parts = [];
-    
+
     // 添加标题
     if (postBody.title) {
       parts.push(postBody.title);
     }
-    
+
     // 遍历内容段落
     if (Array.isArray(postBody.content)) {
       for (const paragraph of postBody.content) {
         if (!Array.isArray(paragraph)) continue;
-        
+
         const lineTexts = [];
         for (const element of paragraph) {
           if (element.tag === 'text' && element.text) {
@@ -509,13 +527,13 @@ function extractTextFromPost(content) {
             lineTexts.push(element.text || '');
           }
         }
-        
+
         if (lineTexts.length > 0) {
           parts.push(lineTexts.join(''));
         }
       }
     }
-    
+
     return parts.join('\n').trim();
   } catch (error) {
     console.error('[Post解析] 富文本解析失败:', error.message, JSON.stringify(content).substring(0, 500));
@@ -528,19 +546,22 @@ function extractTextFromPost(content) {
 function parseMessage(text) {
   // 移除 @ 机器人的部分
   const cleanText = text.replace(/@[\w\u4e00-\u9fa5]+/g, '').trim();
-  
-  // 检测模式关键词
-  let mode = 'agent';
+
+  // 默认模式来自环境变量 CURSOR_DEFAULT_MODE，消息前缀可覆盖
+  let mode = config.defaultMode;
   let prompt = cleanText;
-  
+
   if (cleanText.startsWith('/ask ') || cleanText.startsWith('问：') || cleanText.startsWith('问:')) {
     mode = 'ask';
     prompt = cleanText.replace(/^(\/ask\s+|问[：:]\s*)/, '');
   } else if (cleanText.startsWith('/plan ') || cleanText.startsWith('规划：') || cleanText.startsWith('规划:')) {
     mode = 'plan';
     prompt = cleanText.replace(/^(\/plan\s+|规划[：:]\s*)/, '');
+  } else if (cleanText.startsWith('/agent ') || cleanText.startsWith('执行：') || cleanText.startsWith('执行:')) {
+    mode = 'agent';
+    prompt = cleanText.replace(/^(\/agent\s+|执行[：:]\s*)/, '');
   }
-  
+
   return { mode, prompt };
 }
 
@@ -554,9 +575,9 @@ async function sendMessage(chatId, content, msgType = 'text', replyToMessageId =
     if (content.length > maxLength) {
       finalContent = content.substring(0, maxLength) + '\n\n... (内容过长，已截断)';
     }
-    
+
     const msgContent = JSON.stringify({ text: finalContent });
-    
+
     if (replyToMessageId) {
       // 话题模式：回复到话题中
       await client.im.message.reply({
@@ -608,7 +629,7 @@ async function sendMarkdownCard(chatId, content, title = 'Cursor AI 回复', tem
     const card = buildCard(content, title, template);
     const cardJson = JSON.stringify(card);
     let resp;
-    
+
     if (replyToMessageId) {
       // 话题模式：回复到话题中
       resp = await client.im.message.reply({
@@ -664,16 +685,16 @@ async function updateMarkdownCard(messageId, content, title = 'Cursor AI 回复'
 async function uploadImage(imagePath) {
   try {
     console.log(`[飞书] 上传图片: ${imagePath}`);
-    
+
     const imageBuffer = fs.readFileSync(imagePath);
-    
+
     const response = await client.im.image.create({
       data: {
         image_type: 'message',
         image: imageBuffer,
       },
     });
-    
+
     if (response.image_key) {
       console.log(`[飞书] 图片上传成功: ${response.image_key}`);
       return response.image_key;
@@ -690,20 +711,20 @@ async function uploadImage(imagePath) {
 async function uploadFile(filePath) {
   try {
     console.log(`[飞书] 上传文件: ${filePath}`);
-    
+
     // 检查文件是否存在
     if (!fs.existsSync(filePath)) {
       throw new Error(`文件不存在: ${filePath}`);
     }
-    
+
     const fileBuffer = fs.readFileSync(filePath);
     const fileName = path.basename(filePath);
     const fileStats = fs.statSync(filePath);
-    
+
     // 根据文件扩展名确定文件类型
     const ext = path.extname(filePath).toLowerCase();
     let fileType = 'stream'; // 默认为二进制流
-    
+
     // 飞书支持的文件类型: opus, mp4, pdf, doc, xls, ppt, stream
     const typeMap = {
       '.pdf': 'pdf',
@@ -716,9 +737,9 @@ async function uploadFile(filePath) {
       '.mp4': 'mp4',
       '.opus': 'opus',
     };
-    
+
     fileType = typeMap[ext] || 'stream';
-    
+
     const response = await client.im.file.create({
       data: {
         file_type: fileType,
@@ -726,7 +747,7 @@ async function uploadFile(filePath) {
         file: fileBuffer,
       },
     });
-    
+
     if (response.file_key) {
       console.log(`[飞书] 文件上传成功: ${response.file_key}`);
       return {
@@ -747,7 +768,7 @@ async function uploadFile(filePath) {
 async function sendFile(chatId, fileKey, fileName, replyToMessageId = null) {
   try {
     const msgContent = JSON.stringify({ file_key: fileKey });
-    
+
     if (replyToMessageId) {
       await client.im.message.reply({
         path: { message_id: replyToMessageId },
@@ -781,30 +802,30 @@ async function sendLocalFile(chatId, filePath, replyToMessageId = null) {
     if (!path.isAbsolute(filePath)) {
       absolutePath = path.join(config.workDir, filePath);
     }
-    
+
     console.log(`[文件] 准备发送文件: ${absolutePath}`);
-    
+
     // 检查文件是否存在
     if (!fs.existsSync(absolutePath)) {
       throw new Error(`文件不存在: ${absolutePath}`);
     }
-    
+
     // 获取文件信息
     const fileStats = fs.statSync(absolutePath);
     const fileName = path.basename(absolutePath);
-    
+
     // 检查文件大小（飞书限制 30MB）
     const maxSize = 30 * 1024 * 1024; // 30MB
     if (fileStats.size > maxSize) {
       throw new Error(`文件过大（${(fileStats.size / 1024 / 1024).toFixed(2)}MB），飞书限制 30MB`);
     }
-    
+
     // 上传文件
     const { file_key, file_size } = await uploadFile(absolutePath);
-    
+
     // 发送文件消息
     await sendFile(chatId, file_key, fileName, replyToMessageId);
-    
+
     return {
       success: true,
       fileName,
@@ -821,16 +842,16 @@ function listFiles(dirPath = config.workDir, pattern = '') {
   try {
     const files = [];
     const items = fs.readdirSync(dirPath, { withFileTypes: true });
-    
+
     for (const item of items) {
       // 跳过隐藏文件和 node_modules
       if (item.name.startsWith('.') || item.name === 'node_modules') {
         continue;
       }
-      
+
       const fullPath = path.join(dirPath, item.name);
       const relativePath = path.relative(config.workDir, fullPath);
-      
+
       if (item.isFile()) {
         // 如果有 pattern，检查文件名是否匹配
         if (!pattern || item.name.toLowerCase().includes(pattern.toLowerCase())) {
@@ -850,10 +871,10 @@ function listFiles(dirPath = config.workDir, pattern = '') {
         }
       }
     }
-    
+
     // 按修改时间倒序排列
     files.sort((a, b) => b.mtime - a.mtime);
-    
+
     return files;
   } catch (error) {
     console.error('[文件列表] 错误:', error.message);
@@ -873,7 +894,7 @@ function formatFileSize(bytes) {
 async function sendImage(chatId, imageKey, replyToMessageId = null) {
   try {
     const msgContent = JSON.stringify({ image_key: imageKey });
-    
+
     if (replyToMessageId) {
       await client.im.message.reply({
         path: { message_id: replyToMessageId },
@@ -1087,20 +1108,20 @@ async function captureAndSendPhoto(chatId, replyToMessageId = null) {
 // ========== 截图并发送 ==========
 async function captureAndSendScreenshot(chatId, replyToMessageId = null) {
   const tempPath = path.join(process.env.TEMP || '/tmp', `screenshot_${Date.now()}.png`);
-  
+
   try {
     console.log('[截图] 开始截取屏幕...');
-    
+
     // 截取屏幕
     await screenshot({ filename: tempPath, format: 'png' });
     console.log(`[截图] 截图保存到: ${tempPath}`);
-    
+
     // 上传图片
     const imageKey = await uploadImage(tempPath);
-    
+
     // 发送图片
     await sendImage(chatId, imageKey, replyToMessageId);
-    
+
     return true;
   } catch (error) {
     console.error('[截图] 失败:', error.message);
@@ -1125,38 +1146,38 @@ async function handleMessage(event) {
   const chatId = message.chat_id;
   const msgType = message.message_type;
   const createTime = parseInt(message.create_time); // 消息创建时间（毫秒时间戳）
-  
+
   // 话题支持：提取话题根消息 ID
   const rootId = message.root_id || null;
   const parentId = message.parent_id || null;
-  
+
   // 如果消息在话题中，使用消息 ID 作为回复目标（回复会自动归入同一话题）
   const replyToMessageId = rootId ? messageId : null;
-  
+
   // 会话/任务的唯一标识：话题用 chatId:rootId，普通聊天用 chatId
   const threadKey = rootId ? `${chatId}:${rootId}` : chatId;
-  
+
   if (rootId) {
     console.log(`[话题] 检测到话题消息, rootId: ${rootId}, parentId: ${parentId}`);
   }
-  
+
   // 过滤历史消息：只处理服务启动后的消息
   if (createTime < SERVICE_START_TIME) {
     console.log(`[跳过] 历史消息，创建时间: ${new Date(createTime).toLocaleString()}, 服务启动: ${new Date(SERVICE_START_TIME).toLocaleString()}`);
     return;
   }
-  
+
   // 消息去重：防止飞书重试机制导致重复处理
   if (isMessageProcessed(messageId)) {
     return;
   }
-  
+
   // 只处理文本和富文本消息，其他类型（图片、文件、系统通知等）静默忽略
   if (msgType !== 'text' && msgType !== 'post') {
     console.log(`[跳过] 不支持的消息类型: ${msgType}, messageId: ${messageId}`);
     return;
   }
-  
+
   // 群聊中必须 @ 机器人才响应，私聊则直接响应
   const chatType = message.chat_type;
   if (chatType === 'group') {
@@ -1171,11 +1192,11 @@ async function handleMessage(event) {
       return;
     }
   }
-  
+
   // 解析消息内容
   const content = JSON.parse(message.content);
   let text = '';
-  
+
   if (msgType === 'text') {
     // 纯文本消息
     text = content.text || '';
@@ -1184,9 +1205,9 @@ async function handleMessage(event) {
     text = extractTextFromPost(content);
     console.log(`[Post] 从富文本提取的文本: ${text.substring(0, 200)}...`);
   }
-  
+
   console.log(`[收到消息] ${text} (ID: ${messageId}, threadKey: ${threadKey})`);
-  
+
   // Stop 命令 - 终止当前任务
   if (text.includes('/stop') || text === '停止' || text === '终止') {
     const result = stopTask(threadKey);
@@ -1197,7 +1218,7 @@ async function handleMessage(event) {
     }
     return;
   }
-  
+
   // New 命令 - 开始新会话
   if (text.includes('/new') || text === '新会话' || text === '新对话') {
     const hadSession = clearSession(threadKey);
@@ -1208,7 +1229,7 @@ async function handleMessage(event) {
     }
     return;
   }
-  
+
   // Session 命令 - 查看当前会话状态
   if (text.includes('/session') || text === '会话状态') {
     const session = getSession(threadKey);
@@ -1231,28 +1252,20 @@ async function handleMessage(event) {
     }
     return;
   }
-  
+
   // Help 命令 - 帮助信息
   if (text.includes('/help') || text === '帮助') {
     const helpText = `🤖 Cursor AI 助手使用说明
 
 ━━━━━━━━━━━━━━━━━━━━━━
-📝 执行模式（默认）
+⚙️ 默认模式：${config.defaultMode}
 ━━━━━━━━━━━━━━━━━━━━━━
-直接发送消息，AI 将执行代码任务
-例：帮我写一个 Python 计算器
+直接发送消息将使用默认模式
+可用前缀临时切换：
 
-━━━━━━━━━━━━━━━━━━━━━━
-❓ 问答模式（只读）
-━━━━━━━━━━━━━━━━━━━━━━
-/ask 你的问题
-或：问：你的问题
-
-━━━━━━━━━━━━━━━━━━━━━━
-📋 规划模式
-━━━━━━━━━━━━━━━━━━━━━━
-/plan 你的任务
-或：规划：你的任务
+/ask 或 问：     只读问答
+/agent 或 执行： 执行改代码
+/plan 或 规划：  任务规划
 
 ━━━━━━━━━━━━━━━━━━━━━━
 💬 会话管理
@@ -1282,12 +1295,13 @@ async function handleMessage(event) {
 ━━━━━━━━━━━━━━━━━━━━━━
 ⚙️ 当前配置
 ━━━━━━━━━━━━━━━━━━━━━━
-工作目录：${config.workDir}`;
-    
+工作目录：${config.workDir}
+默认模式：${config.defaultMode}`;
+
     await sendMessage(chatId, helpText, 'text', replyToMessageId);
     return;
   }
-  
+
   // Photo 命令 - 拍照并发送
   if (text.includes('/photo') || text === '拍照' || text === '拍个照') {
     await sendMessage(chatId, '📷 正在从摄像头拍照...', 'text', replyToMessageId);
@@ -1298,7 +1312,7 @@ async function handleMessage(event) {
     }
     return;
   }
-  
+
   // Screenshot 命令 - 截图并发送
   if (text.includes('/screenshot') || text === '截图' || text === '截屏') {
     await sendMessage(chatId, '📸 正在截取屏幕...', 'text', replyToMessageId);
@@ -1309,7 +1323,7 @@ async function handleMessage(event) {
     }
     return;
   }
-  
+
   // Log 命令 - 查看日志
   if (text.startsWith('/log') || text === '日志') {
     // 解析行数参数，默认 10 行
@@ -1322,23 +1336,23 @@ async function handleMessage(event) {
         lines = 200;
       }
     }
-    
+
     const logContent = readLogFile(lines);
     await sendMessage(chatId, logContent, 'text', replyToMessageId);
     return;
   }
-  
+
   // File 命令 - 发送文件
   if (text.startsWith('/file ') || text.startsWith('发送文件 ') || text.startsWith('发文件 ')) {
     const filePath = text.replace(/^(\/file\s+|发送文件\s+|发文件\s+)/, '').trim();
-    
+
     if (!filePath) {
       await sendMessage(chatId, '请指定文件路径\n\n用法: /file <文件路径>\n例如: /file src/index.js\n\n提示: 使用 /ls 命令查看可用文件', 'text', replyToMessageId);
       return;
     }
-    
+
     await sendMessage(chatId, `📤 正在发送文件: ${filePath}`, 'text', replyToMessageId);
-    
+
     try {
       const result = await sendLocalFile(chatId, filePath, replyToMessageId);
       await sendMessage(chatId, `✅ 文件发送成功\n\n文件名: ${result.fileName}\n大小: ${formatFileSize(result.fileSize)}`, 'text', replyToMessageId);
@@ -1347,93 +1361,93 @@ async function handleMessage(event) {
     }
     return;
   }
-  
+
   // Ls 命令 - 列出文件
   if (text.startsWith('/ls') || text === '文件列表' || text === '列出文件') {
     // 解析搜索参数
     const match = text.match(/^\/ls\s+(.+)/);
     const pattern = match ? match[1].trim() : '';
-    
+
     const files = listFiles(config.workDir, pattern);
-    
+
     if (files.length === 0) {
-      await sendMessage(chatId, pattern 
-        ? `未找到匹配 "${pattern}" 的文件`
-        : '工作目录下没有文件', 'text', replyToMessageId);
+      await sendMessage(chatId, pattern
+          ? `未找到匹配 "${pattern}" 的文件`
+          : '工作目录下没有文件', 'text', replyToMessageId);
       return;
     }
-    
+
     // 只显示前 20 个文件
     const displayFiles = files.slice(0, 20);
-    
+
     let fileList = `📁 工作目录文件${pattern ? ` (搜索: ${pattern})` : ''}\n\n`;
     fileList += displayFiles.map((f, i) => {
       const sizeStr = formatFileSize(f.size);
-      const timeStr = new Date(f.mtime).toLocaleString('zh-CN', { 
-        month: '2-digit', 
-        day: '2-digit', 
-        hour: '2-digit', 
-        minute: '2-digit' 
+      const timeStr = new Date(f.mtime).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit'
       });
       return `${i + 1}. ${f.path}\n   ${sizeStr} | ${timeStr}`;
     }).join('\n\n');
-    
+
     if (files.length > 20) {
       fileList += `\n\n... 还有 ${files.length - 20} 个文件`;
     }
-    
+
     fileList += '\n\n💡 使用 /file <路径> 发送文件';
-    
+
     await sendMessage(chatId, fileList, 'text', replyToMessageId);
     return;
   }
-  
+
   // 解析消息
   const { mode, prompt } = parseMessage(text);
-  
+
   if (!prompt) {
     await sendMessage(chatId, '请输入您的问题或任务~', 'text', replyToMessageId);
     return;
   }
-  
+
   // 发送处理中提示
   const modeNames = {
     agent: '执行',
     ask: '查询',
     plan: '规划',
   };
-  
+
   // 检查是否有现有会话（使用 threadKey 区分不同话题）
   const existingSession = getSession(threadKey);
   const sessionHint = existingSession ? '（继续对话）' : '（新会话）';
-  
+
   // 发送初始流式卡片（替代"请稍候"）
   const streamingTitle = `⏳ ${modeNames[mode]}中${sessionHint}...`;
   const streamCardId = await sendMarkdownCard(chatId, '思考中...', streamingTitle, 'wathet', replyToMessageId);
-  
+
   // 设置当前活跃的 chatId（供 API 接口使用）
   currentActiveChatId = chatId;
-  
+
   try {
     // 流式回调：实时更新飞书卡片（返回 Promise 以支持链式等待）
     const onStream = (text) => {
       return updateMarkdownCard(streamCardId, text, streamingTitle, 'wathet');
     };
-    
+
     // 调用 Cursor CLI（传入 threadKey 以支持 stop 命令 + 流式回调）
     const result = await callCursorCLI(prompt, mode, threadKey, onStream);
-    
+
     // 最终更新卡片为完成状态
     const cardTitle = `✅ ${modeNames[mode]}完成`;
     await updateMarkdownCard(streamCardId, result, cardTitle, 'green');
   } catch (error) {
     console.error('[错误]', error);
-    
+
     // 如果是用户主动停止的，不显示错误
     if (error.message === 'STOPPED_BY_USER') {
       return;
     }
-    
+
     await sendMessage(chatId, `❌ 执行出错：${error.message}`, 'text', replyToMessageId);
   }
 }
@@ -1446,52 +1460,52 @@ function startApiServer() {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    
+
     // 处理 OPTIONS 预检请求
     if (req.method === 'OPTIONS') {
       res.writeHead(200);
       res.end();
       return;
     }
-    
+
     // 只处理 POST /send-file
     if (req.method === 'POST' && req.url === '/send-file') {
       let body = '';
-      
+
       req.on('data', chunk => {
         body += chunk.toString();
       });
-      
+
       req.on('end', async () => {
         try {
           const data = JSON.parse(body);
           const filePath = data.file_path;
-          
+
           if (!filePath) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: false, error: '缺少 file_path 参数' }));
             return;
           }
-          
+
           if (!currentActiveChatId) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: false, error: '没有活跃的聊天会话' }));
             return;
           }
-          
+
           console.log(`[API] 收到文件发送请求: ${filePath} -> ${currentActiveChatId}`);
-          
+
           // 发送文件
           const result = await sendLocalFile(currentActiveChatId, filePath);
-          
+
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ 
-            success: true, 
+          res.end(JSON.stringify({
+            success: true,
             message: '文件发送成功',
             fileName: result.fileName,
             fileSize: result.fileSize,
           }));
-          
+
           console.log(`[API] 文件发送成功: ${result.fileName}`);
         } catch (error) {
           console.error(`[API] 文件发送失败:`, error.message);
@@ -1499,12 +1513,12 @@ function startApiServer() {
           res.end(JSON.stringify({ success: false, error: error.message }));
         }
       });
-    } 
+    }
     // 健康检查接口
     else if (req.method === 'GET' && req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ 
-        status: 'ok', 
+      res.end(JSON.stringify({
+        status: 'ok',
         activeChatId: currentActiveChatId,
         workDir: config.workDir,
       }));
@@ -1515,13 +1529,13 @@ function startApiServer() {
       res.end(JSON.stringify({ error: 'Not Found' }));
     }
   });
-  
+
   server.listen(config.apiPort, '127.0.0.1', () => {
     console.log(`📡 API 服务已启动: http://localhost:${config.apiPort}`);
     console.log(`   - POST /send-file - 发送文件到飞书`);
     console.log(`   - GET /health - 健康检查`);
   });
-  
+
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
       console.error(`❌ 端口 ${config.apiPort} 已被占用，请修改 API_PORT 环境变量`);
@@ -1529,7 +1543,7 @@ function startApiServer() {
       console.error(`❌ API 服务启动失败:`, err.message);
     }
   });
-  
+
   return server;
 }
 
@@ -1540,20 +1554,21 @@ async function startWebSocket() {
   console.log('========================================');
   console.log(`App ID: ${config.appId.substring(0, 8)}...`);
   console.log(`工作目录: ${config.workDir}`);
+  console.log(`默认模式: ${config.defaultMode}`);
   console.log(`启动时间: ${new Date(SERVICE_START_TIME).toLocaleString()}`);
   console.log(`历史消息: 将被自动过滤`);
   console.log('');
-  
+
   // 获取机器人自身信息（用于群聊 @ 判断）
   await fetchBotInfo();
-  
+
   // 创建 WebSocket 客户端
   const wsClient = new lark.WSClient({
     appId: config.appId,
     appSecret: config.appSecret,
     loggerLevel: lark.LoggerLevel.info,
   });
-  
+
   // 注册消息事件处理器
   wsClient.start({
     eventDispatcher: new lark.EventDispatcher({}).register({
@@ -1567,7 +1582,7 @@ async function startWebSocket() {
       },
     }),
   });
-  
+
   console.log('✅ WebSocket 长连接已建立');
   console.log('📱 现在可以在飞书中 @机器人 发送消息了');
   console.log('');
