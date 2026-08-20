@@ -127,6 +127,7 @@ nano .env  # 或使用其他编辑器
 | `FEISHU_APP_SECRET` | ✅ | 飞书应用 App Secret |
 | `CURSOR_WORK_DIR` | ❌ | Cursor 工作目录，默认当前目录 |
 | `CURSOR_TIMEOUT` | ❌ | 命令超时时间（毫秒），默认 300000 |
+| `CURSOR_DEFAULT_MODE` | ❌ | 默认模式：`ask` / `agent` / `plan`，默认 `agent` |
 | `API_PORT` | ❌ | 本地 API 端口，默认 3456 |
 | `RIPGREP_PATH` | ❌ | ripgrep 安装路径 |
 
@@ -216,10 +217,10 @@ npm run dev
 
 ### 基本用法
 
-直接发送消息，AI 将执行代码任务：
+直接发送消息，使用 `.env` 中 `CURSOR_DEFAULT_MODE` 指定的默认模式（未配置则为 `agent`）：
 
 ```
-@Cursor AI 助手 帮我写一个 Python 快速排序算法
+@Cursor AI 助手 这段代码是怎么工作的？
 ```
 
 ### 文件发送（核心功能）
@@ -233,24 +234,6 @@ npm run dev
 ```
 
 **触发关键词**：消息中包含 `发送`、`发给我`、`给我`、`发我`、`传给我`、`send`、`发到飞书` 时，新生成的文件会自动发送。
-
-### 问答模式
-
-只读模式，不执行代码修改：
-
-```
-@Cursor AI 助手 /ask 什么是闭包？
-@Cursor AI 助手 问：如何优化这段代码的性能？
-```
-
-### 规划模式
-
-生成任务计划：
-
-```
-@Cursor AI 助手 /plan 重构用户认证模块
-@Cursor AI 助手 规划：实现一个博客系统
-```
 
 ### 会话管理
 
